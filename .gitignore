@@ -1,0 +1,15 @@
+.venv/
+imagesTr_topbrain_mr/
+labelsTr_topbrain_mr/
+data_h5/
+checkpoints/**
+!checkpoints/*/
+!checkpoints/*/fold*/
+!checkpoints/*/fold*/best_checkpoint.pytorch
+predictions/
+configs/
+pytorch-3dunet-master/
+figure_data.npz
+*.h5
+*.nii.gz
+.DS_Store

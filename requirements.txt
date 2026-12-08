@@ -1,0 +1,7 @@
+# install pytorch-3dunet itself from the provided zip:  pip install -e ./pytorch-3dunet-master
+nibabel
+h5py
+numpy
+scipy
+scikit-image>=0.23   # 3D skeletonize for clDice
+pyyaml
