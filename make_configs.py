@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 """
-Write pytorch-3dunet train/test YAML configs for every cross-validation fold.
+Step 2 of the pipeline: write the pytorch-3dunet settings files (YAML) for every
+cross-validation fold.
 
 Two tasks are generated:
-  binary      vessel vs background (uses the 'label_binary' dataset), 2 output channels
-  multiclass  all 42 TopBrain MRA vessel classes (uses 'label'), 43 output channels
+  binary      vessel vs background (trained on the 'label_binary' dataset), 2 output channels
+  multiclass  all 42 TopBrain MRA vessel classes (trained on 'label'), 43 output channels
 
-For the multiclass task the cross-entropy loss gets class weights computed from the
-training cases of each fold (square root of median-frequency balancing), so tiny
-vessels such as the Acom or AChA are not ignored.
+For each task and fold k it writes, into <out>/<task>/:
+  train_fold{k}.yaml            training on the other folds, validation on fold k
+  test_fold{k}.yaml             prediction of fold k with the trained model
+  test_unlabelled_fold{k}.yaml  prediction of the unlabelled scans (only if there are any)
 
-Usage
-  python make_configs.py --data data_h5 --out configs --checkpoints checkpoints
-  python make_configs.py --data data_h5 --out configs --patch 48 128 128   # smaller GPU
+The configs contain absolute paths, so run this on the machine that will use them.
+
+Settings we used for our results (laptop GPU):
+  python make_configs.py --data data_h5 --out configs --iters 4000 --val-every 500 \
+         --patch 48 128 128 --num-workers 2
 """
 import argparse
 import json
@@ -22,21 +26,31 @@ import h5py
 import numpy as np
 import yaml
 
-N_CLASSES = 43
+N_CLASSES = 43  # background + 42 vessel classes
 
 
 class NoAliasDumper(yaml.SafeDumper):
-    """Write repeated lists in full instead of YAML anchors (&id001), so configs stay easy to read."""
+    """Write repeated lists in full instead of YAML anchors (&id001), so the configs stay readable."""
 
     def ignore_aliases(self, data):
         return True
 
 
+# ============================================================================ building blocks
 def class_weights(files):
+    """Weights for the cross-entropy loss of the 42-class model.
+
+    Vessel sizes differ by more than 250x (ICA ~50,000 voxels, AChA ~200), and background is
+    ~99.5 % of all voxels. Without weights the network can ignore small vessels and still get
+    a low loss. We use square-root median-frequency balancing:
+        weight(c) = sqrt( median frequency / frequency of class c )
+    computed on the training scans of the fold only, clipped to [0.05, 20] and scaled to a
+    mean of 1. The square root keeps the weights from becoming extreme.
+    """
     counts = np.zeros(N_CLASSES)
     for f in files:
         with h5py.File(f, "r") as h:
-            counts += h.attrs["class_voxels"]
+            counts += h.attrs["class_voxels"]  # stored by prepare_data.py
     freq = counts / counts.sum()
     present = freq > 0
     w = np.ones(N_CLASSES)
@@ -46,11 +60,13 @@ def class_weights(files):
 
 
 def train_transforms():
-    """Augmentations that keep left/right anatomy valid.
+    """Data augmentation applied to training patches (the same random values to image and label).
 
-    No RandomFlip and no RandomRotate90: both can swap the left and right side of the head,
-    which would make 'R-' and 'L-' labels wrong. Rotation is a small in-plane (Y-X) angle only,
-    because voxels are twice as thick along Z.
+    - small rotation (up to 15 degrees) in the Y-X plane only, because voxels are twice as thick along Z
+    - occasional elastic deformation (10 % of patches)
+    - occasional Gaussian noise on the image (20 % of patches)
+    No flips and no 90-degree rotations: they would swap the left and right side of the head and
+    make the 'R-' and 'L-' vessel labels wrong. Labels use interpolation order 0 to stay integers.
     """
     raw = [
         {"name": "RandomRotate", "axes": [[2, 1]], "angle_spectrum": 15, "mode": "reflect", "order": 1},
@@ -67,13 +83,17 @@ def train_transforms():
 
 
 def eval_transforms(with_label=True):
-    t = {"raw": [{"name": "ToTensor", "expand_dims": True}]}  # data already normalised by prepare_data.py
+    """No augmentation for validation/testing. The data is already normalised by prepare_data.py,
+    so the repo's own per-patch 'Standardize' step is deliberately left out."""
+    t = {"raw": [{"name": "ToTensor", "expand_dims": True}]}
     if with_label:
         t["label"] = [{"name": "ToTensor", "expand_dims": False, "dtype": "int64"}]
     return t
 
 
 def model_cfg(out_channels, f_maps):
+    """3D U-Net: 1 input channel (the MRA), 4 levels with f_maps feature maps per level
+    (32, 64, 128, 256), GroupNorm + Conv + ReLU blocks ('gcr'), softmax output."""
     return {
         "name": "UNet3D",
         "in_channels": 1,
@@ -86,7 +106,9 @@ def model_cfg(out_channels, f_maps):
     }
 
 
+# ============================================================================ full configs
 def train_config(task, fold, train_files, val_files, a):
+    """Training config for one task and fold."""
     n_out = 2 if task == "binary" else N_CLASSES
     label_path = "label_binary" if task == "binary" else "label"
     loss = {"name": "CrossEntropyLoss"}
@@ -99,15 +121,16 @@ def train_config(task, fold, train_files, val_files, a):
             "checkpoint_dir": str(Path(a.checkpoints) / task / f"fold{fold}"),
             "resume": None,
             "pre_trained": None,
-            "validate_after_iters": a.val_every,
+            "validate_after_iters": a.val_every,   # validate (and save checkpoints) this often
             "log_after_iters": 100,
-            "max_num_epochs": 1000,
+            "max_num_epochs": 1000,                # placeholder: max_num_iterations stops training first
             "max_num_iterations": a.iters,
-            "eval_score_higher_is_better": True,
+            "eval_score_higher_is_better": True,   # keep the checkpoint with the highest mean IoU
         },
         "loss": loss,
-        "optimizer": {"learning_rate": a.lr, "weight_decay": 1e-5},
+        "optimizer": {"learning_rate": a.lr, "weight_decay": 1e-5},  # Adam
         "eval_metric": {"name": "MeanIoU", "skip_background": True},
+        # halve the learning rate when the validation score stops improving for 6 validations
         "lr_scheduler": {"name": "ReduceLROnPlateau", "mode": "max",
                          "factor": 0.5, "patience": 6},
         "loaders": {
@@ -122,9 +145,9 @@ def train_config(task, fold, train_files, val_files, a):
                 "slice_builder": {
                     "name": "FilterSliceBuilder",
                     "patch_shape": patch,
-                    # 50% overlap between neighbouring training patches
+                    # 50 % overlap between neighbouring training patches
                     "stride_shape": [max(1, p // 2) for p in patch],
-                    # keep patches with >= 0.5% vessel voxels, plus 5% of the near-empty ones
+                    # keep patches with >= 0.5 % vessel voxels, plus 5 % of the near-empty ones
                     "threshold": 0.005,
                     "slack_acceptance": 0.05,
                 },
@@ -141,13 +164,17 @@ def train_config(task, fold, train_files, val_files, a):
 
 
 def test_config(task, fold, test_files, a, output_dir):
+    """Prediction config: runs the best checkpoint of the fold over whole scans, patch by patch."""
     n_out = 2 if task == "binary" else N_CLASSES
     patch = list(a.patch)
-    # halo multiple of 4, so patch + 2*halo stays divisible by 8 (needed by the 4-level U-Net)
+    # The halo is extra context read around each patch and thrown away afterwards, which avoids
+    # visible seams between patches. A multiple of 4 keeps patch + 2*halo divisible by 8,
+    # as the 4-level U-Net requires.
     halo = [max(4, 4 * round(p / 32)) for p in patch]
     return {
         "model_path": str(Path(a.checkpoints) / task / f"fold{fold}" / "best_checkpoint.pytorch"),
         "model": model_cfg(n_out, a.f_maps),
+        # save_segmentation: store the predicted class per voxel (argmax), not probabilities
         "predictor": {"name": "StandardPredictor", "save_segmentation": True},
         "loaders": {
             "dataset": "StandardHDF5Dataset",
@@ -158,7 +185,6 @@ def test_config(task, fold, test_files, a, output_dir):
             "output_dir": output_dir,
             "test": {
                 "file_paths": test_files,
-                # halo = extra context read around each patch, then discarded (avoids seams between patches)
                 "slice_builder": {"name": "SliceBuilder", "patch_shape": patch, "stride_shape": patch,
                                   "halo_shape": halo},
                 "transformer": eval_transforms(with_label=False),
@@ -167,6 +193,7 @@ def test_config(task, fold, test_files, a, output_dir):
     }
 
 
+# ============================================================================ main
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", required=True, help="output folder of prepare_data.py")
@@ -182,6 +209,8 @@ def main():
     ap.add_argument("--val-every", type=int, default=500)
     ap.add_argument("--lr", type=float, default=2e-4)
     a = ap.parse_args()
+
+    # Each U-Net level halves the patch size, so every dimension must be divisible by 2^(levels-1).
     depth_factor = 2 ** (len(a.f_maps) - 1)
     if any(p % depth_factor for p in a.patch):
         ap.error(f"every patch dimension must be divisible by {depth_factor} for {len(a.f_maps)} U-Net levels")

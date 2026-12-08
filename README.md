@@ -1,113 +1,106 @@
 # SIP2-Segmentation-Challenge
 
-This contains files to reproduce the results we gathered from the TopBrain 2025 challenge as INSA Lyon students in 2026.
+Brain-vessel segmentation in 3D MRA scans with a 3D U-Net, on the
+[TopBrain 2025](https://topbrain2025.grand-challenge.org) challenge data.
+Image Processing (SIP2) project, INSA Lyon, 2026.
 
-**To reproduce our scores** (no retraining): put the TopBrain MRA data and our checkpoints folder in this folder, then run bash evaluate_only.sh
+We train two models with [pytorch-3dunet](https://github.com/wolny/pytorch-3dunet):
 
-## TopBrain MRA vessel segmentation with pytorch-3dunet
+- **binary**: vessel vs background
+- **42-class**: every voxel labelled as one of the 42 named TopBrain MRA vessels (or background)
 
-Code for segmenting 42 brain-vessel classes in the TopBrain 2025 MRA data with a 3D U-Net
-(pytorch-3dunet), plus a classical Frangi baseline for comparison.
+Both are evaluated with 5-fold cross-validation on the 25 labelled MRA scans, so every patient
+is tested by a model that never saw it during training.
 
-## Files
+## Results (25 patients, 5-fold cross-validation, 4,000 training iterations per fold)
 
-| File | What it does |
-|---|---|
-| `prepare_data.py` | NIfTI → HDF5: scale intensities, resample mr_006, normalise each scan, crop, reorder axes to Z-Y-X, make 5 folds |
-| `make_configs.py` | Writes pytorch-3dunet train/test configs for every fold (binary and 42-class tasks) |
-| `run_fold.sh` | Train → predict → evaluate one fold |
-| `evaluate.py` | Per-class Dice, vessel presence/absence, merged-vessel Dice, clDice, Betti-0 error → CSV |
-| `export_nifti.py` | Puts predictions back on the original NIfTI grid, for viewing in ITK-SNAP |
-| `frangi_baseline.py` | Classical baseline (Frangi vesselness + threshold), CPU only |
-| `labelmap_topbrain_mr.txt` | Class names/colours (ITK-SNAP label file) |
+| Model | Dice (all vessels merged) | clDice | Betti-0 error | Mean Dice over the 42 classes |
+|---|---|---|---|---|
+| Binary U-Net | **0.70 ± 0.10** | 0.59 ± 0.08 | 444 ± 167 | – |
+| 42-class U-Net | 0.60 ± 0.08 | – | 1,139 ± 336 | 0.01 |
 
-## Setup
+The 42-class model finds vessels but names only the largest ones (ICA, M2): with this short
+training it collapses onto a few frequent classes. Per-patient and per-vessel scores are in
+`results/`.
 
-```bash
-conda create -n topbrain python=3.11 -y && conda activate topbrain
-pip install torch --index-url https://download.pytorch.org/whl/cu121   # pick the CUDA build that matches your GPU
-pip install -e ./pytorch-3dunet-master                                  # provides train3dunet / predict3dunet
-pip install -r requirements.txt
-```
+## Reproducing our results (no retraining, ~30 minutes)
 
-Expected data layout (from the TopBrain release):
+The 10 trained models are included in `checkpoints/`, so the scores above can be reproduced
+without training.
 
-```
-imagesTr_topbrain_mr/topcow_mr_001_0000.nii.gz ...
-labelsTr_topbrain_mr/topcow_mr_001.nii.gz ...
-```
+1. **Get the code and set up Python** (3.11 or newer):
 
-## 1. Prepare the data (once, ~3-5 min, CPU)
+   ```bash
+   git clone https://github.com/ngocphuongpham/SIP2-Segmentation-Challenge.git
+   cd SIP2-Segmentation-Challenge
+   python3 -m venv .venv
+   source .venv/bin/activate
+   pip install torch          # on an NVIDIA GPU, use the CUDA build from pytorch.org instead
+   git clone https://github.com/wolny/pytorch-3dunet.git pytorch-3dunet-master
+   pip install -e ./pytorch-3dunet-master    # provides train3dunet / predict3dunet
+   pip install -r requirements.txt
+   ```
+
+2. **Download the data.** Get the TopBrain 2025 MRA training release from
+   <https://topbrain2025.grand-challenge.org> and put its two MRA folders here:
+
+   ```
+   imagesTr_topbrain_mr/topcow_mr_001_0000.nii.gz ...
+   labelsTr_topbrain_mr/topcow_mr_001.nii.gz ...
+   ```
+
+3. **Run:**
+
+   ```bash
+   bash evaluate_only.sh
+   ```
+
+   It prepares the data, predicts the test patients of every fold with both models, and prints
+   the scores over all 25 patients (also written to `results/binary_all/` and
+   `results/multiclass_all/`).
+
+## Retraining from scratch (~14 hours on a laptop GPU)
 
 ```bash
 python prepare_data.py --images imagesTr_topbrain_mr --labels labelsTr_topbrain_mr --out data_h5
+python make_configs.py --data data_h5 --out configs --iters 4000 --val-every 500 --patch 48 128 128 --num-workers 2
+for task in binary multiclass; do for fold in 0 1 2 3 4; do bash run_fold.sh $task $fold; done; done
+python evaluate.py --pred 'predictions/binary/fold*' --gt data_h5/labelled --out results/binary_all --binary
+python evaluate.py --pred 'predictions/multiclass/fold*' --gt data_h5/labelled --out results/multiclass_all --no-cldice
 ```
 
-Creates `data_h5/labelled/*.h5`, `data_h5/unlabelled/*.h5` (scans with no label file) and
-`data_h5/splits.json` (5 folds of 4 validation patients; rare classes spread across folds).
+Training is random, so retrained models give close but not identical scores.
 
-## 2. Write the configs
+## Files
 
-```bash
-python make_configs.py --data data_h5 --out configs
-# smaller GPU (< 12 GB): python make_configs.py --data data_h5 --out configs --patch 48 128 128
-# quick test run:        add --iters 2000
-```
+| File | Pipeline step | What it does |
+|---|---|---|
+| `prepare_data.py` | 1 | NIfTI → HDF5: intensity scaling, per-scan normalisation, resampling of mr_006, cropping, axis reordering; 5 balanced folds (fixed seed) |
+| `make_configs.py` | 2 | Writes the pytorch-3dunet training and prediction configs for every fold, with class weights for the 42-class loss |
+| `run_fold.sh` | 3 | Trains, predicts and evaluates one fold of one model |
+| `evaluate.py` | 4 | Dice, clDice, Betti-0 error and per-vessel presence → CSV files |
+| `evaluate_only.sh` | – | Reproduces our scores from the trained models |
+| `checkpoints/` | – | Our 10 trained models (`<binary or multiclass>/fold<k>/best_checkpoint.pytorch`) |
+| `results/` | – | Our scores per fold and over all 25 patients |
+| `export_nifti.py` | optional | Converts predictions back to NIfTI, to view them in ITK-SNAP with `labelmap_topbrain_mr.txt` |
+| `export_figure_data.py` | optional | Exports the 2D projections used for the prediction figure in our presentation |
+| `frangi_baseline.py` | optional | Classical baseline: Frangi vesselness filter + threshold |
+| `labelmap_topbrain_mr.txt` | – | Vessel names and colours (ITK-SNAP label file from the challenge) |
 
-Paths inside the configs are absolute, so run this on the machine you train on.
+## Main design choices
 
-## 3. Train, predict and evaluate
+- **Per-scan normalisation** (clip to the 0.5–99.5 percentiles of the head, then z-score) instead
+  of pytorch-3dunet's per-patch normalisation, so a vessel looks the same in every patch.
+- **No flips or 90° rotations** during augmentation: they swap the left and right side of the
+  head and would make the `R-`/`L-` vessel labels wrong.
+- **Class-weighted cross-entropy** for the 42-class model: vessel sizes differ by more than 250×
+  and background is ~99.5 % of the voxels.
+- **Patches of 48 × 128 × 128 voxels** (Z, Y, X): fewer slices along Z because voxels are twice
+  as thick in that direction (0.3 × 0.3 × 0.6 mm).
 
-Start with the binary task to check the whole pipeline, then the 42-class one:
+## Data and citation
 
-```bash
-bash run_fold.sh binary 0
-bash run_fold.sh multiclass 0
-# then folds 1-4 for the final numbers
-python evaluate.py --pred 'predictions/multiclass/fold*' --gt data_h5/labelled --out results/multiclass_all
-```
-
-Training curves: `tensorboard --logdir checkpoints`.
-
-Predictions on the unlabelled scans (023-027), e.g. for figures:
-
-```bash
-predict3dunet --config configs/multiclass/test_unlabelled_fold0.yaml
-python export_nifti.py --pred predictions/multiclass/unlabelled_fold0 --data data_h5/unlabelled --out nifti_preds
-```
-
-Open the original scan in ITK-SNAP, load `nifti_preds/mr_025_pred.nii.gz` as segmentation and
-`labelmap_topbrain_mr.txt` as the label description file.
-
-## 4. Classical baseline (optional, CPU, ~2-3 min per scan)
-
-```bash
-python frangi_baseline.py --data data_h5 --out predictions/frangi
-python evaluate.py --pred 'predictions/frangi/fold*' --gt data_h5/labelled --out results/frangi --binary
-```
-
-The threshold is tuned on each fold's training scans only, so it is directly comparable
-with the binary U-Net.
-
-## Design choices worth explaining in the report
-
-- **Normalisation once per scan** (percentile clip + z-score on head voxels) instead of
-  pytorch-3dunet's `Standardize`, which normalises every patch separately.
-- **No flips or 90° rotations**: they swap the left and right side of the head and would
-  make `R-`/`L-` labels wrong. Only small in-plane rotations, elastic deformation and noise.
-- **Class-weighted cross-entropy** (square root of median-frequency balancing): background
-  is ~99.5% of voxels and the ICA is ~100× bigger than the Acom or AChA.
-- **Anisotropic voxels** (0.3 × 0.3 × 0.6 mm): patches are smaller along Z (64 × 160 × 160).
-- **mr_006** has a different spacing and is resampled to match the others.
-- **Cropping**: labelled scans are cropped to the vessels plus 20 mm. In practice this keeps
-  almost the whole scan because the external carotid branches reach the scalp.
-
-## Memory
-
-`StandardHDF5Dataset` loads all training scans into RAM (~250 MB each, ~5 GB for one fold).
-If that's too much, set `dataset: LazyHDF5Dataset` in the train configs.
-
-## Data citation
-
-TopBrain challenge: https://topbrain2025.grand-challenge.org
-TopCoW preprint: https://arxiv.org/abs/2312.17670
+The data is not included in this repository. It belongs to the University Hospital Zurich and is
+released for non-commercial use under the terms in the challenge's `License.txt`. If you use it,
+cite the TopBrain challenge (<https://topbrain2025.grand-challenge.org>) and the TopCoW preprint
+(<https://arxiv.org/abs/2312.17670>).
